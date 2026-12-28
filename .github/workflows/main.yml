@@ -1,4 +1,4 @@
-name: Pella Auto Renew
+name: Auto Re
 
 on:
   schedule:
