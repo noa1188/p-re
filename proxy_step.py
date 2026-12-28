@@ -4,8 +4,10 @@ Drop-in replacement for pella-auto-renew's proxy_step.py. Differences from the
 original one-liner version:
 
 * UK_PROXY scheme is honoured: socks5:// / socks5h:// -> socks outbound,
-  http:// / https:// -> http outbound. The original ignored the scheme and
-  always spoke SOCKS5, so an HTTP proxy upstream just reset the connection.
+  http:// / https:// -> http outbound, vmess:// share link -> vmess
+  outbound (tcp/ws/grpc/http/httpupgrade, with or without TLS). The
+  original ignored the scheme and always spoke SOCKS5, so an HTTP proxy
+  upstream just reset the connection.
 * Also accepts the common provider format host:port:user:pass (assumed SOCKS5).
 * Empty username/password are omitted instead of sent as empty strings.
 * sing-box config is checked, startup is waited on, and on failure the
@@ -15,6 +17,7 @@ original one-liner version:
   connection does not fail the whole workflow.
 """
 
+import base64
 import glob
 import io
 import json
@@ -121,6 +124,105 @@ def build_config(scheme, host, port, username, password):
     }
 
 
+def parse_vmess(raw):
+    """Parse a vmess:// share link into a sing-box vmess outbound.
+
+    Returns (outbound, secrets_to_redact, info_string).
+    """
+    payload = raw.strip()[len("vmess://"):].split("#", 1)[0].strip()
+    payload += "=" * (-len(payload) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(payload)
+        node = json.loads(decoded.decode("utf-8"))
+    except Exception:
+        raise ValueError(
+            "vmess:// link is not valid base64 JSON; copy the whole link "
+            "again, it may have been truncated"
+        ) from None
+
+    server = str(node.get("add") or "")
+    uuid = str(node.get("id") or "")
+    try:
+        port = int(node.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not server or not uuid or not port:
+        raise ValueError("vmess link is missing add/port/id fields")
+
+    try:
+        alter_id = int(node.get("aid") or 0)
+    except (TypeError, ValueError):
+        alter_id = 0
+    outbound = {
+        "type": "vmess",
+        "tag": "out",
+        "server": server,
+        "server_port": port,
+        "uuid": uuid,
+        "security": str(node.get("scy") or "auto"),
+        "alter_id": alter_id,
+    }
+
+    net = str(node.get("net") or "tcp").lower()
+    host = str(node.get("host") or "")
+    path = str(node.get("path") or "")
+    if net in ("tcp", ""):
+        pass
+    elif net == "ws":
+        ws_path, _, query = path.partition("?")
+        transport = {"type": "ws", "path": ws_path or "/"}
+        if host:
+            transport["headers"] = {"Host": host}
+        ed = urllib.parse.parse_qs(query).get("ed", [""])[0]
+        if ed.isdigit():
+            transport["max_early_data"] = int(ed)
+            transport["early_data_header_name"] = "Sec-WebSocket-Protocol"
+        outbound["transport"] = transport
+    elif net == "grpc":
+        outbound["transport"] = {
+            "type": "grpc",
+            "service_name": path.lstrip("/"),
+        }
+    elif net in ("http", "h2"):
+        transport = {"type": "http", "path": path or "/"}
+        if host:
+            transport["host"] = [h.strip() for h in host.split(",") if h.strip()]
+        outbound["transport"] = transport
+    elif net == "httpupgrade":
+        transport = {"type": "httpupgrade", "path": path or "/"}
+        if host:
+            transport["host"] = host
+        outbound["transport"] = transport
+    elif net in ("xhttp", "splithttp"):
+        raise ValueError(
+            "this vmess node uses XHTTP transport, which sing-box 1.11.15 "
+            "does not support; use a ws/grpc/tcp vmess node instead"
+        )
+    else:
+        raise ValueError(f"unsupported vmess transport net={net!r}")
+
+    tls_on = str(node.get("tls") or "").lower() in ("tls", "true", "1")
+    sni = str(node.get("sni") or "")
+    if tls_on or sni:
+        tls = {"enabled": True, "server_name": sni or host or server}
+        if str(node.get("allowInsecure") or "").lower() in ("true", "1"):
+            tls["insecure"] = True
+        alpn = str(node.get("alpn") or "")
+        if alpn:
+            tls["alpn"] = [a.strip() for a in alpn.split(",") if a.strip()]
+        fp = str(node.get("fp") or "")
+        if fp:
+            tls["utls"] = {"enabled": True, "fingerprint": fp}
+        outbound["tls"] = tls
+
+    secrets = [server, uuid, host, sni]
+    info = (
+        f"UK_PROXY scheme=vmess net={net} "
+        f"tls={'yes' if 'tls' in outbound else 'no'} alter_id={alter_id}"
+    )
+    return outbound, secrets, info
+
+
 def redact(text, secrets):
     for s in secrets:
         if s:
@@ -156,26 +258,42 @@ def wait_for_port(proc, timeout=15):
 
 
 def main():
+    raw = (os.environ.get("UK_PROXY") or "").strip().strip('"').strip("'")
     try:
-        scheme, host, port, username, password = parse_proxy(
-            os.environ.get("UK_PROXY", "")
-        )
+        if raw.lower().startswith("vmess://"):
+            outbound, secrets, info = parse_vmess(raw)
+            cfg = {
+                "log": {"level": "info"},
+                "inbounds": [
+                    {
+                        "type": "mixed",
+                        "tag": "in",
+                        "listen": "127.0.0.1",
+                        "listen_port": LOCAL_PORT,
+                    }
+                ],
+                "outbounds": [outbound],
+                "route": {"final": "out"},
+            }
+            print(info)
+        else:
+            scheme, host, port, username, password = parse_proxy(raw)
+            secrets = [host, username, password]
+            # Never print host/credentials. Lengths let the owner spot a
+            # truncated or mis-encoded secret against the provider panel.
+            print(
+                f"UK_PROXY scheme={scheme} auth={'yes' if username else 'no'} "
+                f"username_len={len(username)} password_len={len(password)}"
+            )
+            cfg = build_config(scheme, host, port, username, password)
     except ValueError as e:
         print(f"ERROR: {e}")
         print(
-            "Set the UK_PROXY secret to e.g. "
-            "socks5://user:pass@host:port (URL-encode special chars "
-            "in user/pass), or http://user:pass@host:port for an HTTP proxy."
+            "Set the UK_PROXY secret to socks5://user:pass@host:port "
+            "(URL-encode special chars in user/pass), "
+            "http://user:pass@host:port, or a vmess:// share link."
         )
         return 1
-    # Never print host/credentials. Lengths let the owner spot a truncated
-    # or mis-encoded secret by comparing with the provider panel.
-    print(
-        f"UK_PROXY scheme={scheme} auth={'yes' if username else 'no'} "
-        f"username_len={len(username)} password_len={len(password)}"
-    )
-
-    cfg = build_config(scheme, host, port, username, password)
     with open("sb.json", "w", encoding="utf-8") as f:
         json.dump(cfg, f)
 
@@ -193,7 +311,7 @@ def main():
     )
     if check.returncode != 0:
         print("ERROR: sing-box rejected the generated config:")
-        print(redact(check.stdout + check.stderr, [host, username, password]))
+        print(redact(check.stdout + check.stderr, secrets))
         return 1
 
     log = open("sb.log", "w", encoding="utf-8")
@@ -202,7 +320,6 @@ def main():
         stdout=log,
         stderr=subprocess.STDOUT,
     )
-    secrets = [host, username, password]
     if not wait_for_port(proc):
         print("ERROR: sing-box did not start listening on 127.0.0.1:1080")
         dump_log(secrets)
