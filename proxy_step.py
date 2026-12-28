@@ -134,10 +134,12 @@ def dump_log(secrets):
             lines = f.read().splitlines()[-40:]
     except OSError:
         print("--- sb.log not found ---")
-        return
+        return ""
+    text = "\n".join(lines)
     print("--- sb.log (last 40 lines, credentials/host redacted) ---")
-    print(redact("\n".join(lines), secrets))
+    print(redact(text, secrets))
     print("--- end sb.log ---")
+    return text
 
 
 def wait_for_port(proc, timeout=15):
@@ -166,8 +168,12 @@ def main():
             "in user/pass), or http://user:pass@host:port for an HTTP proxy."
         )
         return 1
-    # Never print host/credentials; scheme + auth presence is enough to debug.
-    print(f"UK_PROXY scheme={scheme} auth={'yes' if username else 'no'}")
+    # Never print host/credentials. Lengths let the owner spot a truncated
+    # or mis-encoded secret by comparing with the provider panel.
+    print(
+        f"UK_PROXY scheme={scheme} auth={'yes' if username else 'no'} "
+        f"username_len={len(username)} password_len={len(password)}"
+    )
 
     cfg = build_config(scheme, host, port, username, password)
     with open("sb.json", "w", encoding="utf-8") as f:
@@ -226,14 +232,25 @@ def main():
           "upstream proxy failed:")
     for e in errors:
         print(" ", e)
-    dump_log(secrets)
-    print(
-        "Likely causes, in order: upstream proxy expired / wrong "
-        "username-password; UK_PROXY protocol does not match the proxy "
-        "(socks5 vs http); provider blocks GitHub Actions IPs or needs "
-        "your IP whitelisted; upstream host/port wrong. Test the same "
-        "proxy from your own machine first to split local vs Actions."
-    )
+    log_text = dump_log(secrets)
+    if "incorrect user name or password" in log_text:
+        print(
+            "DIAGNOSIS: upstream SOCKS5 server was reached and rejected "
+            "the username/password. Check: secret copied exactly (compare "
+            "username_len/password_len above with the provider panel); "
+            "special chars in user/pass URL-encoded (@ %40, # %23, "
+            "/ %2F, ? %3F, % %25); proxy not expired / traffic not "
+            "exhausted; provider auth mode is username-password, not "
+            "IP-whitelist-only (Actions IPs change every run)."
+        )
+    else:
+        print(
+            "Likely causes, in order: upstream proxy expired / wrong "
+            "username-password; UK_PROXY protocol does not match the proxy "
+            "(socks5 vs http); provider blocks GitHub Actions IPs or needs "
+            "your IP whitelisted; upstream host/port wrong. Test the same "
+            "proxy from your own machine first to split local vs Actions."
+        )
     return 1
 
 
